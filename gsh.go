@@ -8,51 +8,130 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"golang.org/x/term"
 )
 
 func main() {
 	reader := bufio.NewReader(os.Stdin)
 
-	hostname, err := os.Hostname()
 	history := list.New()
+	tabWidth := 4
+
+	fd := int(os.Stdin.Fd())
+	// enable raw mode
+	oldState, err := term.MakeRaw(fd)
+
+	if err != nil {
+		panic(err)
+	}
+
+	// return to the cooked mode
+	defer term.Restore(int(os.Stdin.Fd()), oldState)
+
+	// vars to hold user inputs
+	var line []byte
+	buf := make([]byte, 3)
+
+	// the prompt 👀
+	printPrompt()
+
+	head := history.Front()
+	curr := head
 
 	for {
-		dir, errDir := os.Getwd()
-		if err == nil && errDir == nil {
-			if len(dir) > 20 {
-				splittedDir := strings.Split(dir, "/")
-				fmt.Print("👀 <" + hostname + "> '" + "../" + splittedDir[len(splittedDir)-1] + "' ")
-			} else {
-				fmt.Print("👀 <" + hostname + "> '" + dir + "' ")
-			}
-		} else {
-			fmt.Print("👀 gsh ")
-		}
-		// Read the keyboard input.
-		input, err := reader.ReadString('\n')
 
-		// Read up or down keys
-		// input, err = reader.ReadString("^[[A")
+		// actually reading things from user
+		n, err := reader.Read(buf)
 
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}
 
-		// handle exec
-		if err = execInput(input, history); err != nil {
-			fmt.Fprintln(os.Stderr, err)
+		// checking for up and down keys
+		if n == 3 && buf[0] == 27 && buf[1] == '[' {
+			switch buf[2] {
+			case 'A':
+				if curr != nil {
+					if val, ok := curr.Value.(string); ok {
+						for range len(line) {
+							fmt.Print("\b \b")
+						}
+						line = []byte(val)
+					}
+					fmt.Print(string(line))
+					if curr.Next() != nil {
+						curr = curr.Next()
+					}
+				}
+			case 'B':
+				if curr.Prev() != nil {
+					curr = curr.Prev()
+
+					if val, ok := curr.Value.(string); ok {
+						for range len(line) {
+							fmt.Print("\b \b")
+						}
+						line = []byte(val)
+					}
+					fmt.Print(string(line))
+				}
+			}
+			continue
+		}
+
+		if n == 1 {
+			switch buf[0] {
+			case 3: // Ctrl + C
+				fmt.Print("\r\nSeeya 💛")
+				return
+			case 13, 10: // Enter(carriage return and line feed)
+				os.Stdout.Write([]byte{'\r', '\n'})
+				// exec the command
+				if err := execInput(string(line), history, int(os.Stdin.Fd()), oldState); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+				}
+				curr = history.Front()
+
+				line = line[:0]
+				fmt.Print("\r")
+				printPrompt()
+
+			case 127, 8: // backspace
+				if len(line) > 0 {
+					line = line[:len(line)-1]
+					fmt.Print("\b \b")
+				}
+			case 9: // tab
+				for range tabWidth {
+					line = append(line, ' ')
+				}
+				fmt.Print("\t")
+			case 12: // form feed
+				if err := execInput("clear", history, int(os.Stdin.Fd()), oldState); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+				}
+				printPrompt()
+			default:
+				if buf[0] >= 32 && buf[0] <= 126 {
+					line = append(line, buf[0])
+					os.Stdout.Write([]byte{buf[0]})
+				}
+			}
 		}
 	}
 }
 
-func execInput(input string, history *list.List) error {
-	// remove the new line character
-	input = strings.TrimSuffix(input, "\n")
+func execInput(input string, history *list.List, fd int, oldState *term.State) error {
 
 	history.PushFront(input)
 
 	// split the input to separate the command and args
 	args := strings.Split(input, " ")
+
+	if len(args) == 0 {
+		return nil
+	}
 
 	switch args[0] {
 	case "cd":
@@ -62,19 +141,23 @@ func execInput(input string, history *list.List) error {
 
 		return os.Chdir(args[1])
 	case "history":
-		head := history.Front()
-		for head != nil {
-			fmt.Println(head.Value)
-			head = head.Next()
-		}
-		return nil;
+		fmt.Print("history\r\n")
+		return nil
 	case "exit":
+		term.Restore(fd, oldState)
 		fmt.Println("Seeya 👋")
 		os.Exit(0)
 	}
 
+	term.Restore(fd, oldState)
+
+	// re-enable raw mode
+	defer term.MakeRaw(fd)
+
 	// prepare the command to exec
 	cmd := exec.Command(args[0], args[1:]...)
+
+	cmd.Stdin = os.Stdin
 
 	// setting the output devices
 	cmd.Stderr = os.Stderr
@@ -82,4 +165,23 @@ func execInput(input string, history *list.List) error {
 
 	// exec the command
 	return cmd.Run()
+}
+
+func printPrompt() {
+	// prompt releated shite
+	dir, errDir := os.Getwd()
+	hostname, err := os.Hostname()
+
+	prompt := "👀 gsh"
+
+	if err == nil && errDir == nil {
+		if len(dir) > 20 {
+			splittedDir := strings.Split(dir, "/")
+			prompt = "👀 <" + hostname + "> '" + "../" + splittedDir[len(splittedDir)-1] + "' "
+		} else {
+			prompt = "👀 <" + hostname + "> '" + dir + "' "
+		}
+	}
+
+	fmt.Print(prompt)
 }
