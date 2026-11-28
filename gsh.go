@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"encoding/json/v2"
 
 	"golang.org/x/term"
+	"github.com/fatih/color"
 )
 
 func main() {
@@ -38,7 +40,7 @@ func main() {
 
 	head := history.Front()
 	curr := head
-
+	
 	for {
 
 		// actually reading things from user
@@ -171,17 +173,58 @@ func printPrompt() {
 	// prompt releated shite
 	dir, errDir := os.Getwd()
 	hostname, err := os.Hostname()
+	home, hasHome := os.LookupEnv("HOME")
+	nameColor := color.New(color.FgCyan).PrintFunc()
+	yellow := color.New(color.FgHiYellow).PrintFunc()
+	emoji := "👀"
+	
+	if hasHome {
+		file, err := os.ReadFile(home + "/gshrc.json")
+		if err != nil {
+			fmt.Println(os.Stderr, err)
+		}
 
-	prompt := "👀 gsh"
+		// unmarshall json config file
+
+		var config map[string]any
+		err = json.Unmarshal(file, &config)
+		if err != nil {
+			fmt.Println(os.Stderr, err)
+		}
+
+		// check if prompt file is in config
+		if prompt, hasPrompt := config["prompt"].(map[string]any); hasPrompt {
+			if emj, exists := prompt["emoji"].(string); exists {
+				emoji = emj
+			} else if nmColor, exists := prompt["nameColor"].(string); exists {
+				rgb := strings.Split(nmColor, " ")
+				if len(rgb) == 3 {
+					nameColor = color.RGB(rgb[0], rgb[1], rgb[2]).PrintFunc()
+				}
+			}
+		}
+
+
+	} else {
+		fmt.Println(os.Stdout, "Warning: 'HOME' envar not set. Thus, not able to read config file, if any.")
+	}
+
+	fmt.Print(emoji)
 
 	if err == nil && errDir == nil {
 		if len(dir) > 20 {
 			splittedDir := strings.Split(dir, "/")
-			prompt = "👀 <" + hostname + "> '" + "../" + splittedDir[len(splittedDir)-1] + "' "
+			nameColor(" <" + hostname + "> ")
+			yellow("' ../" + splittedDir[len(splittedDir) - 1] + "' ")
+			return;
 		} else {
-			prompt = "👀 <" + hostname + "> '" + dir + "' "
+			nameColor(" <" + hostname + "> ")
+			yellow("'" + dir + "' ")
+			return;
 		}
+	} else {
+		fmt.Fprintln(os.Stderr, err)
 	}
 
-	fmt.Print(prompt)
+	cyan(" gsh")
 }
