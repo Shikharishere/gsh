@@ -2,28 +2,24 @@ package main
 
 import (
 	"bufio"
-	"container/list"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
-	"encoding/json/v2"
 
-	"golang.org/x/term"
 	"github.com/fatih/color"
+	"golang.org/x/term"
 )
 
 func main() {
+	cfg := LoadConfig()
 	reader := bufio.NewReader(os.Stdin)
-
-	history := list.New()
+	history := NewHistory(cfg.HistorySize)
 	tabWidth := 4
-
+	
 	fd := int(os.Stdin.Fd())
-	// enable raw mode
-	oldState, err := term.MakeRaw(fd)
-
+	oldState, err := term.MakeRaw(fd) // enable raw mode
 	if err != nil {
 		panic(err)
 	}
@@ -32,51 +28,46 @@ func main() {
 	defer term.Restore(int(os.Stdin.Fd()), oldState)
 
 	// vars to hold user inputs
-	var line []byte
+	var line []rune
+	cursor := 0
 	buf := make([]byte, 3)
 
 	// the prompt 👀
-	printPrompt()
-
-	head := history.Front()
-	curr := head
+	printPrompt(cfg)
 	
 	for {
 
 		// actually reading things from user
 		n, err := reader.Read(buf)
-
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
+			continue;
 		}
 
 		// checking for up and down keys
 		if n == 3 && buf[0] == 27 && buf[1] == '[' {
 			switch buf[2] {
-			case 'A':
-				if curr != nil {
-					if val, ok := curr.Value.(string); ok {
-						for range len(line) {
-							fmt.Print("\b \b")
-						}
-						line = []byte(val)
-					}
-					fmt.Print(string(line))
-					if curr.Next() != nil {
-						curr = curr.Next()
-					}
+			case 'A': // up
+				if cmd, ok := history.Up(); ok {
+					line = []rune(cmd)
+					cursor = len(line)
+					redrawLine(cfg, line, cursor)
 				}
-			case 'B':
-				if curr.Prev() != nil {
-					curr = curr.Prev()
-
-					if val, ok := curr.Value.(string); ok {
-						for range len(line) {
-							fmt.Print("\b \b")
-						}
-						line = []byte(val)
-					}
-					fmt.Print(string(line))
+			case 'B': // down
+				if cmd, ok := history.Down(); ok {
+					line = []rune(cmd)
+					cursor = len(line)
+					redrawLine(cfg, line, cursor)
+				}
+			case 'C': // right
+				if cursor < len(line) {
+					cursor++;
+					redrawLine(cfg, line, cursor)
+				}
+			case 'D': // left
+				if cursor > 0 {
+					cursor--;
+					redrawLine(cfg, line, cursor)
 				}
 			}
 			continue
@@ -85,65 +76,104 @@ func main() {
 		if n == 1 {
 			switch buf[0] {
 			case 3: // Ctrl + C
-				fmt.Print("\r\nSeeya 💛")
+				fmt.Print("\r\nSeeya 👋\r\n")
 				return
 			case 13, 10: // Enter(carriage return and line feed)
-				os.Stdout.Write([]byte{'\r', '\n'})
+				fmt.Print("\r\n")
+				input := string(line)
+
 				// exec the command
-				if err := execInput(string(line), history, int(os.Stdin.Fd()), oldState); err != nil {
-					fmt.Fprintln(os.Stderr, err)
+				if err := execInput(input, history, cfg, int(os.Stdin.Fd()), oldState); err != nil {
+					fmt.Fprintf(os.Stderr, "%v\r\n", err)
 				}
-				curr = history.Front()
 
 				line = line[:0]
-				fmt.Print("\r")
-				printPrompt()
+				cursor = 0
+				printPrompt(cfg)
 
 			case 127, 8: // backspace
 				if len(line) > 0 {
-					line = line[:len(line)-1]
-					fmt.Print("\b \b")
+					line = append(line[:cursor-1], line[cursor:]...)
+					cursor--;
+					redrawLine(cfg, line, cursor)
 				}
 			case 9: // tab
-				for range tabWidth {
-					line = append(line, ' ')
+				spaces := make([]rune, tabWidth)
+				for i := range spaces {
+					spaces[i] = ' '
 				}
-				fmt.Print("\t")
-			case 12: // form feed
-				if err := execInput("clear", history, int(os.Stdin.Fd()), oldState); err != nil {
-					fmt.Fprintln(os.Stderr, err)
-				}
-				printPrompt()
+				line = append(line[:cursor], append(spaces, line[cursor:]...)...)
+				cursor += tabWidth
+				redrawLine(cfg, line, cursor)
+			case 12: // form feed / Ctrl + L (clear screen)
+				fmt.Print("\x1b[2J\x1b[H")
+				redrawLine(cfg, line, cursor)
 			default:
 				if buf[0] >= 32 && buf[0] <= 126 {
-					line = append(line, buf[0])
-					os.Stdout.Write([]byte{buf[0]})
+					ch := rune(buf[0])
+					if cursor == len(line) {
+						line = append(line, ch)
+						cursor++;
+						os.Stdout.Write([]byte{buf[0]})
+					} else {
+						line = append(line[:cursor], append([]rune{ch}, line[cursor:]...)...)
+						cursor++;
+						redrawLine(cfg, line, cursor)
+					}
 				}
 			}
 		}
 	}
 }
 
-func execInput(input string, history *list.List, fd int, oldState *term.State) error {
+// redrawLine clears the current line, reprints the prompt + buffer,
+// and moves the cursor back to its exact position.
+func redrawLine(cfg Config, line []rune, cursor int) {
+	fmt.Print("\r")
+	printPrompt(cfg)
+	fmt.Print(string(line))
+	fmt.Print("\x1b[K") // clear any leftover characters to the right
+	if diff := len(line) - cursor; diff > 0 {
+		fmt.Printf("\x1b[%dD", diff)
+	}
+}
 
-	history.PushFront(input)
+func execInput(input string, history *History, cfg Config, fd int, oldState *term.State) error {
+
+	if strings.TrimSpace(input) == "" {
+		return nil;
+	}
+
+	// add cmd to history
+	history.Add(input)
 
 	// split the input to separate the command and args
-	args := strings.Split(input, " ")
-
+	args, err := ParseInput(input, cfg.Aliases)
+	if err != nil {
+		return err
+	}
 	if len(args) == 0 {
 		return nil
 	}
 
 	switch args[0] {
 	case "cd":
+		target := ""
 		if len(args) < 2 {
-			return errors.New("path required")
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			target = home
+		} else {
+			target = args[1]
 		}
 
-		return os.Chdir(args[1])
+		return os.Chdir(target)
 	case "history":
-		fmt.Print("history\r\n")
+		for i, cmd := range history.All() {
+			fmt.Printf("%d %s\r\n", i+1, cmd)
+		}
 		return nil
 	case "exit":
 		term.Restore(fd, oldState)
@@ -151,9 +181,8 @@ func execInput(input string, history *list.List, fd int, oldState *term.State) e
 		os.Exit(0)
 	}
 
+	// restore cooked mode while running external commands
 	term.Restore(fd, oldState)
-
-	// re-enable raw mode
 	defer term.MakeRaw(fd)
 
 	// prepare the command to exec
@@ -169,62 +198,27 @@ func execInput(input string, history *list.List, fd int, oldState *term.State) e
 	return cmd.Run()
 }
 
-func printPrompt() {
+func printPrompt(cfg Config) {
 	// prompt releated shite
 	dir, errDir := os.Getwd()
-	hostname, err := os.Hostname()
-	home, hasHome := os.LookupEnv("HOME")
-	nameColor := color.New(color.FgCyan).PrintFunc()
-	yellow := color.New(color.FgHiYellow).PrintFunc()
-	emoji := "👀"
-	
-	if hasHome {
-		file, err := os.ReadFile(home + "/gshrc.json")
-		if err != nil {
-			fmt.Println(os.Stderr, err)
-		}
+	hostname, errHost := os.Hostname()
 
-		// unmarshall json config file
+	nc := cfg.Prompt.NameColor
+	dc := cfg.Prompt.DirColor
+	nameColor := color.RGB(nc[0], nc[1], nc[2]).PrintFunc()
+	dirColor := color.RGB(dc[0], dc[1], dc[2]).PrintFunc()
 
-		var config map[string]any
-		err = json.Unmarshal(file, &config)
-		if err != nil {
-			fmt.Println(os.Stderr, err)
-		}
+	fmt.Print(cfg.Prompt.Emoji)
 
-		// check if prompt file is in config
-		if prompt, hasPrompt := config["prompt"].(map[string]any); hasPrompt {
-			if emj, exists := prompt["emoji"].(string); exists {
-				emoji = emj
-			} else if nmColor, exists := prompt["nameColor"].(string); exists {
-				rgb := strings.Split(nmColor, " ")
-				if len(rgb) == 3 {
-					nameColor = color.RGB(rgb[0], rgb[1], rgb[2]).PrintFunc()
-				}
-			}
-		}
-
-
-	} else {
-		fmt.Println(os.Stdout, "Warning: 'HOME' envar not set. Thus, not able to read config file, if any.")
-	}
-
-	fmt.Print(emoji)
-
-	if err == nil && errDir == nil {
+	if errHost == nil && errDir == nil {
+		nameColor(" <" + hostname + "> ")
 		if len(dir) > 20 {
-			splittedDir := strings.Split(dir, "/")
-			nameColor(" <" + hostname + "> ")
-			yellow("' ../" + splittedDir[len(splittedDir) - 1] + "' ")
-			return;
+			dirColor("'../" + filepath.Base(dir) + "' ")
 		} else {
-			nameColor(" <" + hostname + "> ")
-			yellow("'" + dir + "' ")
-			return;
+			dirColor("'" + dir + "' ")
 		}
-	} else {
-		fmt.Fprintln(os.Stderr, err)
+		return
 	}
 
-	cyan(" gsh")
+	nameColor(" gsh ")
 }
